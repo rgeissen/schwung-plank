@@ -325,6 +325,14 @@ typedef struct {
     float   wheel, string_bend;   /* pitch wheel and protocol bend, -1..1  */
     uint32_t rx_notes, rx_ccs, rx_proto;  /* what has arrived (get_param "rx_debug", for device checks) */
     int     rx_last_cc, rx_last_val;
+    /* What the string is doing, for a picture of it (get_param "live_string"):
+     * written where the wrapper decides it, read 30 times a second. */
+    uint64_t now;           /* frames rendered so far                       */
+    uint64_t pluck_at;      /* frame of the last pluck (0: none yet)        */
+    uint64_t key_at;        /* frame the key last moved                     */
+    float   key_from;       /* the key it moved from, or -1 before the first */
+    float   slide_acc;      /* the slide pads' travel since the last pluck  */
+    float   level;          /* the string's output, a peak follower         */
 
     /* voice inputs (bass.dsp) */
     FAUSTFLOAT *z_gate, *z_gain, *z_key, *z_freq, *z_trigger, *z_wake;
@@ -487,6 +495,10 @@ static void voice_wake(plank_t *inst) {
 }
 
 static void voice_note_change(plank_t *inst, float note) {
+    if (inst->z_key && *inst->z_key != (FAUSTFLOAT)note) {
+        inst->key_from = inst->pluck_at ? (float)*inst->z_key : -1.0f;
+        inst->key_at = inst->now;
+    }
     if (inst->z_key) *inst->z_key = (FAUSTFLOAT)note;
     if (inst->z_freq) *inst->z_freq = (FAUSTFLOAT)note_to_freq(note);
 }
@@ -550,6 +562,9 @@ static void voice_note_on(plank_t *inst, float note, float velocity) {
      * DSP never sees the Trigger zone at 0, so without the forced edge a
      * repeated note at the same velocity does not pluck. A sequenced line
      * (Plank PLAYER's root eighths) does exactly that on every note. */
+    /* live_string: does this pluck? Faust plucks on a rising Trigger, so a
+     * forced edge does, and an unforced one only above the value it holds. */
+    int plucks = retrig_on(inst) || inst->rearm || !inst->z_trigger || velocity > *inst->z_trigger;
     if (retrig_on(inst) || inst->rearm) {
         if (inst->z_trigger) *inst->z_trigger = 0.0f;
         inst->pending_trigger = (float)velocity;
@@ -560,6 +575,7 @@ static void voice_note_on(plank_t *inst, float note, float velocity) {
     if (inst->z_gate) *inst->z_gate = 1.0f;
     if (inst->z_gain) *inst->z_gain = (FAUSTFLOAT)velocity;
     voice_note_change(inst, note);
+    if (plucks) { inst->pluck_at = inst->now ? inst->now : 1; inst->slide_acc = 0.0f; }
 }
 
 static void voice_gate_off(plank_t *inst) {
@@ -909,6 +925,8 @@ static void *v2_create_instance(const char *module_dir, const char *json_default
     inst->note_mute = 0; inst->note_style = 0; inst->note_glide = 0; inst->note_fall = 0;
     inst->slide_target = -1; inst->slide_frames = 0; inst->fall_frames = 0;
     inst->rearm = 0; inst->wheel = 0.0f; inst->string_bend = 0.0f;
+    inst->now = 0; inst->pluck_at = 0; inst->key_at = 0; inst->key_from = -1.0f;
+    inst->slide_acc = 0.0f; inst->level = 0.0f;
     if (module_dir) strncpy(inst->module_dir, module_dir, sizeof(inst->module_dir) - 1);
 
     int sr = (g_host && g_host->sample_rate > 0) ? g_host->sample_rate : MOVE_SAMPLE_RATE;
@@ -1191,6 +1209,46 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
      * waveguide, one string — see the voice-model note at the top. */
     if (strcmp(key, "polyphony") == 0) return snprintf(buf, buf_len, "1");
     /* For device checks: what MIDI has arrived, and the last CC. */
+    /* What the string is doing now, for a picture of it (Pung's screen asks
+     * this 30 times a second while it is shown): no allocation, no lock, a
+     * read of what the wrapper already holds. Times in seconds; -1 = never.
+     *   k   the key the string is stopped at (Faust's key zone), -1 before a note
+     *   k0  the key it moved from, kt seconds since it moved
+     *   gl  the glide's time constant in force (s): glideTerm * Glide Time
+     *   sr  a slide's travel, ms per fret (0: none)
+     *   sk  the slide pads' travel since the last pluck, semitones
+     *   b   pitch wheel and aftertouch, semitones
+     *   g   gate (1 held)    up  the last stroke was an upstroke
+     *   st  the style in force (0 Off, 1 Finger, 2 Pick, 3 Slap)
+     *   mu  palm mute in force 0..1    lg  legato in force    rg  the Ring pad
+     *   v   the last pluck's velocity, t seconds since it
+     *   lv  the string's output (before EQ and Volume), a peak follower
+     * Times stop at 10 s and a level under -80 dB reads 0, so a string at rest
+     * answers the same text every time and a picture of it need not be redrawn. */
+    if (strcmp(key, "live_string") == 0) {
+        const float sr = (float)((g_host && g_host->sample_rate > 0) ? g_host->sample_rate : MOVE_SAMPLE_RATE);
+        const param_def_t *pm = find_param("mute"), *pl = find_param("legato"), *pg = find_param("glide"),
+                          *pt = find_param("glide_ms"), *pw = find_param("pw_range"), *pa = find_param("at_range");
+        #define ZV(p) ((p) && inst->zone_bass[(int)((p) - PARAMS)] ? (float)*inst->zone_bass[(int)((p) - PARAMS)] : 0.0f)
+        int st = 0;
+        for (int s = STYLE_FINGER; s <= STYLE_SLAP; s++) if (inst->z_style[s] && *inst->z_style[s] >= 0.5f) st = s;
+        float glide = fmaxf(ZV(pl), ZV(pg)) * ZV(pt) / 1000.0f;
+        float bend = (inst->z_pitchwheel ? (float)*inst->z_pitchwheel : 0.0f) * ZV(pw)
+                   + (inst->z_aftertouch ? (float)*inst->z_aftertouch : 0.0f) * ZV(pa);
+        #undef ZV
+        return snprintf(buf, buf_len,
+            "{\"k\":%d,\"k0\":%d,\"kt\":%.3f,\"gl\":%.4f,\"sr\":%.1f,\"sk\":%.2f,\"b\":%.3f,\"g\":%d,"
+            "\"up\":%d,\"st\":%d,\"mu\":%.2f,\"lg\":%d,\"rg\":%d,\"v\":%.3f,\"t\":%.3f,\"lv\":%.4f}",
+            inst->pluck_at && inst->z_key ? (int)*inst->z_key : -1, (int)inst->key_from,
+            inst->key_at ? fminf(10.0f, (float)(inst->now - inst->key_at) / sr) : -1.0f,
+            glide, inst->z_slide_rate ? (float)*inst->z_slide_rate : 0.0f, inst->slide_acc, bend,
+            inst->z_gate && *inst->z_gate >= 0.5f, inst->z_pick_up && *inst->z_pick_up >= 0.5f, st,
+            pm && inst->zone_bass[(int)(pm - PARAMS)] ? (float)*inst->zone_bass[(int)(pm - PARAMS)] : 0.0f,
+            pl && inst->zone_bass[(int)(pl - PARAMS)] && *inst->zone_bass[(int)(pl - PARAMS)] >= 0.5f,
+            inst->z_let_ring && *inst->z_let_ring >= 0.5f,
+            inst->z_gain ? (float)*inst->z_gain : 0.0f,
+            inst->pluck_at ? fminf(10.0f, (float)(inst->now - inst->pluck_at) / sr) : -1.0f, inst->level < 1e-4f ? 0.0f : inst->level);
+    }
     if (strcmp(key, "rx_debug") == 0)
         return snprintf(buf, buf_len, "notes %u ccs %u protocol %u last %d=%d", inst->rx_notes, inst->rx_ccs,
                         inst->rx_proto, inst->rx_last_cc, inst->rx_last_val);
@@ -1251,6 +1309,17 @@ static void v2_render_block(void *instance, int16_t *out_lr, int frames) {
         FAUSTFLOAT *bass_out[1] = {inst->mono};
         inst->bass.compute(n, nullptr, bass_out);
 
+        /* live_string: the string's own output, held at its peaks and let go
+         * over ~50 ms; and the slide pads' travel, as bass.dsp counts it
+         * (slideKey: 48 semitones a second at full velocity, from the pluck) */
+        {
+            float pk = 0.0f;
+            for (int i = 0; i < n; i++) { float a = fabsf(inst->mono[i]); if (a > pk) pk = a; }
+            float fall = inst->level * expf(-(float)n / (0.05f * (float)sr));
+            inst->level = pk > fall ? pk : fall;
+            float sl = (inst->z_slide_up ? (float)*inst->z_slide_up : 0.0f) - (inst->z_slide_down ? (float)*inst->z_slide_down : 0.0f);
+            inst->slide_acc += sl * 48.0f * (float)n / (float)sr;
+        }
         FAUSTFLOAT *in[1] = {inst->mono};
         FAUSTFLOAT *outs[2] = {inst->outL, inst->outR};
         inst->out.compute(n, in, outs);
@@ -1265,6 +1334,7 @@ static void v2_render_block(void *instance, int16_t *out_lr, int frames) {
             out_lr[(done + i) * 2 + 1] = (int16_t)lrintf(r * 32767.0f);
         }
         done += n;
+        inst->now += (uint64_t)n;
         inst->rearm = 0;
         protocol_timers(inst, n);
 

@@ -217,6 +217,43 @@ static void protocol_tests(plugin_api_v2_t *api) {
     api->destroy_instance(inst);
 }
 
+/* live_string: what the string is doing, for a picture of it. */
+static float field(const std::string &j, const char *k) {
+    std::string pat = std::string("\"") + k + "\":";
+    size_t at = j.find(pat);
+    return at == std::string::npos ? -999.0f : (float)atof(j.c_str() + at + pat.size());
+}
+static void live_string_tests(plugin_api_v2_t *api) {
+    void *inst = api->create_instance(NULL, NULL);
+    std::string j = get(api, inst, "live_string");
+    ok(field(j, "k") == -1.0f && field(j, "t") == -1.0f, "live_string: no note yet");
+    note_on(api, inst, 52, 100);                         /* E3: key 52 on the string */
+    render_peak(api, inst, 200);
+    j = get(api, inst, "live_string");
+    ok(field(j, "k") == 52.0f && field(j, "g") == 1.0f, "live_string: the key and the gate");
+    ok(field(j, "t") > 0.15f && field(j, "t") < 0.25f, "live_string: seconds since the pluck");
+    ok(field(j, "lv") > 0.01f, "live_string: the string's level while it rings");
+    ok(field(j, "k0") == -1.0f, "live_string: the first note came from nowhere");
+    note_on(api, inst, 55, 100);                         /* same velocity, held: re-pitched, not plucked */
+    render_peak(api, inst, 50);
+    j = get(api, inst, "live_string");
+    ok(field(j, "k") == 55.0f && field(j, "k0") == 52.0f && field(j, "kt") < 0.1f, "live_string: where the key moved from");
+    ok(field(j, "t") > 0.2f, "live_string: a same-velocity note held over does not pluck");
+    note_off(api, inst, 55);
+    render_peak(api, inst, 20);
+    j = get(api, inst, "live_string");
+    ok(field(j, "k") == 52.0f, "live_string: letting go hands the string back to the note below");
+    api->set_param(inst, "altpick", "1");
+    note_off(api, inst, 52);
+    note_on(api, inst, 52, 90);
+    note_off(api, inst, 52);
+    note_on(api, inst, 52, 90);
+    render_peak(api, inst, 20);
+    j = get(api, inst, "live_string");
+    ok(field(j, "up") == 1.0f && field(j, "t") < 0.05f, "live_string: an alternate stroke is an upstroke");
+    api->destroy_instance(inst);
+}
+
 int main(void) {
     plugin_api_v2_t *api = move_plugin_init_v2(NULL);
     ok(api != NULL && api->api_version == 2, "plugin exports api v2");
@@ -758,6 +795,7 @@ int main(void) {
 
     api->destroy_instance(inst);
     protocol_tests(api);
+    live_string_tests(api);
 
     printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
